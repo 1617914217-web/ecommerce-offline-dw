@@ -1,67 +1,63 @@
-"""ADS 每日客单价报表。
+"""ADS daily customer unit price (average transaction value).
 
-指标口径：
-  客单价 = 成功支付金额 / 支付用户数（用户口径）
-  - 支付金额：按 payment_time 归属当天，payment_status='success'。
-  - 支付用户数：同上条件下的 distinct user_id。
-  客单价是不可加事实，不能跨天简单求和。
-
-输出粒度：dt（每日一行）。
+Metric: unit_price = successful_payment_amount / paying_users.
+Unit price is non-additive; cannot be summed across days.
 """
 from __future__ import annotations
 
-from pyspark.sql import DataFrame, SparkSession
-from pyspark.sql import functions as F
+from datetime import datetime
 
-from config import DWD_DIR, ADS_DIR, get_spark_session
+import pandas as pd
+
+from config import DWD_DIR, ADS_DIR
+
+import logging
+logger = logging.getLogger(__name__)
 
 
-def build_customer_unit_price(dt: str, spark: SparkSession | None = None) -> DataFrame:
-    """构建每日客单价。
+def build(dt: str | None = None) -> pd.DataFrame:
+    """Build daily customer unit price."""
+    if dt is None:
+        dt = datetime.now().strftime("%Y-%m-%d")
 
-    Args:
-        dt: 分区日期。
-        spark: 可选的已有 SparkSession。
+    pay_df = _read_partition(DWD_DIR / "dwd_payment", dt)
 
-    Returns:
-        DataFrame，列：dt, payment_amount, payment_user_count,
-        unit_price, etl_time。
-    """
-    close_spark = spark is None
-    if spark is None:
-        spark = get_spark_session()
+    dt_date = pd.Timestamp(dt).date()
 
+    payment_amount = 0.0
+    payment_user_count = 0
+    if not pay_df.empty:
+        day_pay = pay_df[
+            (pay_df["payment_status"] == "success") &
+            (pd.to_datetime(pay_df["payment_time"]).dt.date == dt_date)
+        ]
+        payment_amount = day_pay["payment_amount"].sum()
+        payment_user_count = day_pay["user_id"].nunique()
+
+    unit_price = round(payment_amount / payment_user_count, 2) if payment_user_count > 0 else 0.0
+
+    result = pd.DataFrame([{
+        "dt": dt,
+        "payment_amount": round(float(payment_amount), 2),
+        "payment_user_count": int(payment_user_count),
+        "unit_price": unit_price,
+        "etl_time": pd.Timestamp.now(),
+    }])
+
+    out = ADS_DIR / "ads_customer_unit_price"
+    out.mkdir(parents=True, exist_ok=True)
+    result.to_parquet(out, partition_cols=["dt"], engine="pyarrow", compression="snappy")
+    return result
+
+
+def _read_partition(path, dt):
+    if not list(path.glob("*.parquet")) and not list(path.glob("dt=*")):
+        return pd.DataFrame()
     try:
-        pay_df = spark.read.parquet(str(DWD_DIR / "dwd_payment")).filter(F.col("dt") == dt)
+        return pd.read_parquet(path, filters=[("dt", "==", dt)])
+    except Exception:
+        return pd.DataFrame()
 
-        # 按 payment_time 归属当天，仅成功支付
-        daily_pay = (
-            pay_df
-            .filter(
-                (F.col("payment_status") == "success")
-                & (F.date_trunc("day", F.col("payment_time")) == F.lit(dt).cast("date"))
-            )
-            .agg(
-                F.sum("payment_amount").alias("payment_amount"),
-                F.countDistinct("user_id").alias("payment_user_count"),
-            )
-            .collect()
-        )
 
-        payment_amount = float(daily_pay[0]["payment_amount"] or 0)
-        payment_user_count = int(daily_pay[0]["payment_user_count"] or 0)
-
-        unit_price = round(payment_amount / payment_user_count, 2) if payment_user_count > 0 else 0.0
-
-        result = spark.createDataFrame(
-            [(dt, payment_amount, payment_user_count, unit_price)],
-            schema="dt string, payment_amount double, payment_user_count long, unit_price double",
-        ).withColumn("etl_time", F.current_timestamp())
-
-        output_path = str(ADS_DIR / "ads_customer_unit_price")
-        result.write.mode("overwrite").partitionBy("dt").parquet(output_path)
-
-        return result
-    finally:
-        if close_spark:
-            spark.stop()
+build_customer_unit_price = build
+build_ads_customer_unit_price = build

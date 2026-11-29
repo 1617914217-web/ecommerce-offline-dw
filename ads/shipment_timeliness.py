@@ -1,83 +1,85 @@
-"""ADS 每日发货及时率报表。
+"""ADS daily shipment timeliness rate.
 
-指标口径：
-  发货及时率 = 及时发货订单数 / 应发货订单数
-  - 应发货订单：dwd_order_detail 中 order_status 非 'cancelled' 的订单。
-  - 及时发货：dwd_logistics 中 logistics_node='shipped' 且
-    logistics_time 在对应订单 order_time 的 2 天（48 小时）之内。
-
-输出粒度：dt（每日一行，按应发货订单的 order_time 归属当天）。
+Metric: timeliness_rate = shipped_on_time_orders / should_ship_orders.
+shipped_on_time: node_time - order_time <= 48 hours.
 """
 from __future__ import annotations
 
-from pyspark.sql import DataFrame, SparkSession
-from pyspark.sql import functions as F
+from datetime import datetime
 
-from config import DWD_DIR, ADS_DIR, get_spark_session
+import pandas as pd
+
+from config import DWD_DIR, ADS_DIR
+
+import logging
+logger = logging.getLogger(__name__)
 
 
-def build_shipment_timeliness(dt: str, spark: SparkSession | None = None) -> DataFrame:
-    """构建每日发货及时率。
+def build(dt: str | None = None) -> pd.DataFrame:
+    """Build daily shipment timeliness."""
+    if dt is None:
+        dt = datetime.now().strftime("%Y-%m-%d")
 
-    Args:
-        dt: 分区日期。
-        spark: 可选的已有 SparkSession。
+    order_df = _read_partition(DWD_DIR / "dwd_order_detail", dt)
+    logistics_path = DWD_DIR / "dwd_logistics"
 
-    Returns:
-        DataFrame，列：dt, should_ship_count, shipped_on_time_count,
-        timeliness_rate, etl_time。
-    """
-    close_spark = spark is None
-    if spark is None:
-        spark = get_spark_session()
+    if not list(logistics_path.glob("*.parquet")) and not list(logistics_path.glob("dt=*")):
+        logistics_df = pd.DataFrame()
+    else:
+        logistics_df = pd.read_parquet(logistics_path)
 
-    try:
-        # 应发货订单（当日下单且非取消）
-        order_df = spark.read.parquet(str(DWD_DIR / "dwd_order_detail")).filter(F.col("dt") == dt)
-        should_ship = (
-            order_df
-            .filter(
-                (F.col("order_status") != "cancelled")
-                & (F.date_trunc("day", F.col("order_time")) == F.lit(dt).cast("date"))
-            )
-            .select("order_id", "order_time")
-            .distinct()
-        )
-        should_ship_count = should_ship.count()
+    dt_date = pd.Timestamp(dt).date()
 
-        if should_ship_count == 0:
-            result = spark.createDataFrame(
-                [(dt, 0, 0, 0.0)],
-                schema="dt string, should_ship_count long, shipped_on_time_count long, timeliness_rate double",
-            ).withColumn("etl_time", F.current_timestamp())
+    if order_df.empty:
+        result = pd.DataFrame([{
+            "dt": dt, "should_ship_count": 0, "shipped_on_time_count": 0,
+            "timeliness_rate": 0.0, "etl_time": pd.Timestamp.now(),
+        }])
+    else:
+        should_ship = order_df[
+            (order_df["order_status"] != "cancelled") &
+            (pd.to_datetime(order_df["order_time"]).dt.date == dt_date)
+        ][["order_id", "order_time"]].drop_duplicates()
+
+        should_ship_count = len(should_ship)
+
+        if should_ship_count == 0 or logistics_df.empty:
+            result = pd.DataFrame([{
+                "dt": dt, "should_ship_count": should_ship_count,
+                "shipped_on_time_count": 0, "timeliness_rate": 0.0,
+                "etl_time": pd.Timestamp.now(),
+            }])
         else:
-            # 已发货物流节点
-            logistics_df = spark.read.parquet(str(DWD_DIR / "dwd_logistics")).filter(
-                F.col("logistics_node") == "shipped"
-            )
+            shipped = logistics_df[logistics_df["logistics_node"] == "shipped"]
+            merged = should_ship.merge(shipped, on="order_id", how="inner")
+            merged["order_time_ts"] = pd.to_datetime(merged["order_time_x"] if "order_time_x" in merged.columns else merged["order_time"])
+            merged["node_time_ts"] = pd.to_datetime(merged["node_time"])
+            merged["hours_diff"] = (merged["node_time_ts"] - merged["order_time_ts"]).dt.total_seconds() / 3600
+            shipped_on_time = merged[merged["hours_diff"] <= 48]["order_id"].nunique()
+            timeliness_rate = round(shipped_on_time / should_ship_count, 4) if should_ship_count > 0 else 0.0
 
-            # 关联订单，判断是否在 2 天内发货
-            shipped_orders = (
-                should_ship
-                .join(logistics_df, "order_id", "inner")
-                .filter(
-                    F.unix_timestamp("logistics_time") - F.unix_timestamp("order_time") <= 2 * 24 * 3600
-                )
-                .select("order_id")
-                .distinct()
-            )
-            shipped_on_time_count = shipped_orders.count()
-            timeliness_rate = round(shipped_on_time_count / should_ship_count, 4)
+            result = pd.DataFrame([{
+                "dt": dt,
+                "should_ship_count": int(should_ship_count),
+                "shipped_on_time_count": int(shipped_on_time),
+                "timeliness_rate": timeliness_rate,
+                "etl_time": pd.Timestamp.now(),
+            }])
 
-            result = spark.createDataFrame(
-                [(dt, should_ship_count, shipped_on_time_count, timeliness_rate)],
-                schema="dt string, should_ship_count long, shipped_on_time_count long, timeliness_rate double",
-            ).withColumn("etl_time", F.current_timestamp())
+    out = ADS_DIR / "ads_shipment_timeliness"
+    out.mkdir(parents=True, exist_ok=True)
+    result.to_parquet(out, partition_cols=["dt"], engine="pyarrow", compression="snappy")
+    return result
 
-        output_path = str(ADS_DIR / "ads_shipment_timeliness")
-        result.write.mode("overwrite").partitionBy("dt").parquet(output_path)
 
-        return result
-    finally:
-        if close_spark:
-            spark.stop()
+def _read_partition(path, dt):
+    if not list(path.glob("*.parquet")) and not list(path.glob("dt=*")):
+        return pd.DataFrame()
+    try:
+        return pd.read_parquet(path, filters=[("dt", "==", dt)])
+    except Exception:
+        return pd.DataFrame()
+
+
+build_shipment_timeliness = build
+build_ads_shipment_timeliness = build

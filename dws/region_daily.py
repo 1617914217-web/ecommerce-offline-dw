@@ -1,80 +1,84 @@
-"""DWS 地区日度汇总 —— 每天每个有订单的地区一条记录。
+"""DWS region daily - one row per region_id + dt.
 
-事实粒度：region_id + dt
-通过 dwd_order_detail 与 dim_user 关联获取用户所在地区。
-关联时按订单时间匹配维度有效版本，避免历史订单被错误映射到用户当前地区。
+Granularity: region_id + dt.
+Joins order_detail with dim_user (SCD2) using order_time to match
+valid dimension version.
 """
 from __future__ import annotations
 
-from pyspark.sql import DataFrame, SparkSession
-from pyspark.sql import functions as F
+from datetime import datetime
 
-from config import DWD_DIR, DWS_DIR, get_spark_session
+import pandas as pd
+import numpy as np
+
+from config import DWD_DIR, DWS_DIR
+
+import logging
+logger = logging.getLogger(__name__)
 
 
-def build_region_daily(dt: str, spark: SparkSession | None = None) -> DataFrame:
-    """构建地区日度指标。
+def build(dt: str | None = None) -> pd.DataFrame:
+    """Build DWS region daily aggregates using SCD2-aware user dimension join."""
+    if dt is None:
+        dt = datetime.now().strftime("%Y-%m-%d")
 
-    Args:
-        dt: 分区日期，格式 "yyyy-MM-dd"。
-        spark: 可选的已有 SparkSession。
+    order_df = _read_partition(DWD_DIR / "dwd_order_detail", dt)
 
-    Returns:
-        DataFrame，列：dt, region_id, order_count, order_amount,
-        user_count, etl_time。
-    """
-    close_spark = spark is None
-    if spark is None:
-        spark = get_spark_session()
+    if order_df.empty:
+        return pd.DataFrame()
 
+    user_dim_path = DWD_DIR / "dim_user"
+    if not list(user_dim_path.glob("*.parquet")):
+        logger.warning("[dws_region_daily] dim_user not found")
+        return pd.DataFrame()
+
+    user_dim = pd.read_parquet(user_dim_path)
+
+    # SCD2-aware join: order_time must be within [eff_start_date, eff_end_date)
+    valid_orders = order_df[order_df["order_status"] != "cancelled"].copy()
+    valid_orders["order_time_dt"] = pd.to_datetime(valid_orders["order_time"]).dt.date
+
+    user_dim["eff_start_date"] = pd.to_datetime(user_dim["eff_start_date"]).dt.date
+    user_dim["eff_end_date"] = pd.to_datetime(user_dim["eff_end_date"]).dt.date
+
+    # Merge on user_id then filter by effective date range
+    merged = valid_orders.merge(
+        user_dim[["user_id", "default_region_id", "eff_start_date", "eff_end_date"]],
+        on="user_id", how="inner",
+    )
+    merged = merged[
+        (merged["order_time_dt"] >= merged["eff_start_date"]) &
+        (merged["order_time_dt"] < merged["eff_end_date"])
+    ]
+
+    region_agg = merged.groupby("default_region_id", as_index=False).agg(
+        order_count=("order_id", "nunique"),
+        order_amount=("item_amount", "sum"),
+        user_count=("user_id", "nunique"),
+    )
+    region_agg = region_agg.rename(columns={"default_region_id": "region_id"})
+    region_agg = region_agg[region_agg["region_id"].notna()]
+
+    result = region_agg.copy()
+    result["dt"] = dt
+    result["etl_time"] = pd.Timestamp.now()
+
+    result = result[["dt", "region_id", "order_count", "order_amount", "user_count", "etl_time"]]
+
+    out = DWS_DIR / "dws_region_daily"
+    out.mkdir(parents=True, exist_ok=True)
+    result.to_parquet(out, partition_cols=["dt"], engine="pyarrow", compression="snappy")
+    return result
+
+
+def _read_partition(path, dt):
+    if not list(path.glob("*.parquet")) and not list(path.glob("dt=*")):
+        return pd.DataFrame()
     try:
-        order_df = spark.read.parquet(str(DWD_DIR / "dwd_order_detail")).filter(F.col("dt") == dt)
-        user_dim  = spark.read.parquet(str(DWD_DIR / "dim_user"))
+        return pd.read_parquet(path, filters=[("dt", "==", dt)])
+    except Exception:
+        return pd.DataFrame()
 
-        # 按订单时间匹配维度有效版本（SCD Type 2）
-        # dim_user 含 effective_start_date, effective_end_date, current_flag
-        order_with_region = (
-            order_df
-            .filter(F.col("order_status") != "cancelled")
-            .join(
-                user_dim,
-                on=[
-                    order_df["user_id"] == user_dim["user_id"],
-                    order_df["order_time"] >= user_dim["effective_start_date"],
-                    order_df["order_time"] < user_dim["effective_end_date"],
-                ],
-                how="inner",
-            )
-            .select(order_df["user_id"], order_df["order_id"], order_df["item_amount"],
-                     user_dim["region_id"])
-        )
 
-        region_agg = (
-            order_with_region
-            .groupBy("region_id")
-            .agg(
-                F.countDistinct("order_id").alias("order_count"),
-                F.sum("item_amount").alias("order_amount"),
-                F.countDistinct("user_id").alias("user_count"),
-            )
-            .filter(F.col("region_id").isNotNull())
-        )
-
-        result = (
-            region_agg
-            .withColumn("dt", F.lit(dt))
-            .withColumn("etl_time", F.current_timestamp())
-            .select(
-                "dt", "region_id",
-                "order_count", "order_amount", "user_count",
-                "etl_time",
-            )
-        )
-
-        output_path = str(DWS_DIR / "dws_region_daily")
-        result.write.mode("overwrite").partitionBy("dt").parquet(output_path)
-
-        return result
-    finally:
-        if close_spark:
-            spark.stop()
+build_region_daily = build
+build_dws_region_daily = build

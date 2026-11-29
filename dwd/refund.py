@@ -1,34 +1,62 @@
-"""DWD refund fact table. Granularity: one row per refund_id."""
+"""DWD refund fact table.
+
+Granularity: one row per refund_id.
+"""
 from __future__ import annotations
+
 import logging
 from datetime import datetime
-from pyspark.sql import DataFrame, SparkSession
-from pyspark.sql import functions as F
-from pyspark.sql import Window
+
+import pandas as pd
+import pyarrow.parquet as pq
+
 from config import DWD_DIR, ODS_DIR
+
 logger = logging.getLogger(__name__)
 
 
-def build(spark: SparkSession, date_str: str | None = None) -> DataFrame:
+def _read_ods(table_path):
+    if not table_path.exists() or not list(table_path.glob("dt=*")):
+        return pd.DataFrame()
+    return pq.read_table(str(table_path)).to_pandas()
+
+
+def build(date_str: str | None = None) -> pd.DataFrame:
+    """Build dwd_refund from ODS refund."""
     if date_str is None:
         date_str = datetime.now().strftime("%Y-%m-%d")
-    path = ODS_DIR / "ods_refund"
-    if not list(path.glob("*.parquet")):
+
+    raw = _read_ods(ODS_DIR / "od_refund")
+
+    if raw.empty:
         logger.error("[dwd_refund] ODS not found")
-        return spark.createDataFrame([], "refund_id string")
-    raw = spark.read.parquet(str(path))
-    win = Window.partitionBy("refund_id").orderBy(F.col("ingest_time").desc_nulls_last())
-    deduped = raw.withColumn("_rn", F.row_number().over(win)).filter(F.col("_rn") == 1).drop("_rn")
-    result = deduped.select(
-        F.monotonically_increasing_id().alias("refund_detail_id"),
-        F.col("refund_id"), F.col("order_id"), F.col("user_id"),
-        F.col("refund_amount"), F.col("refund_reason"), F.col("refund_type"),
-        F.col("apply_time"), F.col("refund_status"), F.col("finish_time"),
-        F.date_format(F.col("apply_time"), "yyyyMMdd").cast("int").alias("date_key"),
-        F.col("batch_id"), F.col("dt"),
-        F.current_timestamp().alias("etl_time"),
-    )
+        return pd.DataFrame()
+
+    if "ingest_time" in raw.columns:
+        raw = raw.sort_values("ingest_time", ascending=False)
+    raw = raw.drop_duplicates(subset=["refund_id"], keep="first").reset_index(drop=True)
+
+    result = pd.DataFrame()
+    result["refund_detail_id"] = range(1, len(raw) + 1)
+    result["refund_id"] = raw["refund_id"]
+    result["order_id"] = raw["order_id"]
+    result["order_item_id"] = raw["order_item_id"]
+    result["user_id"] = raw["user_id"]
+    result["refund_amount"] = raw["refund_amount"]
+    result["refund_reason"] = raw["refund_reason"]
+    result["refund_status"] = raw["refund_status"]
+    result["apply_time"] = pd.to_datetime(raw["apply_time"])
+    result["complete_time"] = pd.to_datetime(raw["complete_time"])
+    result["date_key"] = pd.to_datetime(raw["apply_time"]).dt.strftime("%Y%m%d").astype(int)
+    result["batch_id"] = raw["batch_id"]
+    result["dt"] = raw["dt"] = date_str  # override ODS load date with business date
+    result["etl_time"] = pd.Timestamp.now()
+
     out = DWD_DIR / "dwd_refund"
-    result.write.mode("overwrite").partitionBy("dt").parquet(str(out))
-    logger.info("[dwd] dwd_refund: written to %s", out)
+    out.mkdir(parents=True, exist_ok=True)
+    result.to_parquet(out, partition_cols=["dt"], engine="pyarrow", compression="snappy")
+    logger.info("[dwd] dwd_refund: %d rows -> %s", len(result), out)
     return result
+
+
+build_dwd_refund = build

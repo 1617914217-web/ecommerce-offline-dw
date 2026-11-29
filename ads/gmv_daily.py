@@ -1,61 +1,60 @@
-"""ADS 每日 GMV 报表。
+"""ADS daily GMV report.
 
-指标口径：
-  GMV = 有效订单（order_status != 'cancelled'）的 item_amount 合计。
-  不扣除退款、不扣除优惠券（按商品金额统计）。
-
-输出粒度：dt（每日一行）。
+Metric: GMV = sum(item_amount) for orders with order_status != 'cancelled'.
+Does NOT deduct refunds. Does NOT exclude discounts (item_amount is net).
+Output: one row per dt.
 """
 from __future__ import annotations
 
-from pyspark.sql import DataFrame, SparkSession
-from pyspark.sql import functions as F
+from datetime import datetime
 
-from config import DWD_DIR, ADS_DIR, get_spark_session
+import pandas as pd
+import numpy as np
+
+from config import DWD_DIR, ADS_DIR
+
+import logging
+logger = logging.getLogger(__name__)
 
 
-def build_gmv_daily(dt: str, spark: SparkSession | None = None) -> DataFrame:
-    """构建每日 GMV。
+def build(dt: str | None = None) -> pd.DataFrame:
+    """Build daily GMV."""
+    if dt is None:
+        dt = datetime.now().strftime("%Y-%m-%d")
 
-    Args:
-        dt: 分区日期。
-        spark: 可选的已有 SparkSession。
+    order_df = _read_partition(DWD_DIR / "dwd_order_detail", dt)
 
-    Returns:
-        DataFrame，列：dt, gmv, order_count, order_user_count, etl_time。
-    """
-    close_spark = spark is None
-    if spark is None:
-        spark = get_spark_session()
+    if order_df.empty:
+        result = pd.DataFrame([{"dt": dt, "gmv": 0.0, "order_count": 0, "order_user_count": 0}])
+    else:
+        valid = order_df[order_df["order_status"] != "cancelled"]
+        gmv = valid["item_amount"].sum()
+        order_count = valid["order_id"].nunique()
+        order_user_count = valid["user_id"].nunique()
+        result = pd.DataFrame([{
+            "dt": dt,
+            "gmv": round(float(gmv), 2),
+            "order_count": int(order_count),
+            "order_user_count": int(order_user_count),
+        }])
 
+    result["etl_time"] = pd.Timestamp.now()
+    result = result[["dt", "gmv", "order_count", "order_user_count", "etl_time"]]
+
+    out = ADS_DIR / "ads_gmv_daily"
+    out.mkdir(parents=True, exist_ok=True)
+    result.to_parquet(out, partition_cols=["dt"], engine="pyarrow", compression="snappy")
+    return result
+
+
+def _read_partition(path, dt):
+    if not list(path.glob("*.parquet")) and not list(path.glob("dt=*")):
+        return pd.DataFrame()
     try:
-        order_df = spark.read.parquet(str(DWD_DIR / "dwd_order_detail")).filter(F.col("dt") == dt)
+        return pd.read_parquet(path, filters=[("dt", "==", dt)])
+    except Exception:
+        return pd.DataFrame()
 
-        valid_orders = order_df.filter(F.col("order_status") != "cancelled")
 
-        result = (
-            valid_orders
-            .agg(
-                F.sum("item_amount").alias("gmv"),
-                F.countDistinct("order_id").alias("order_count"),
-                F.countDistinct("user_id").alias("order_user_count"),
-            )
-            .withColumn("dt", F.lit(dt))
-            .withColumn("etl_time", F.current_timestamp())
-            .select("dt", "gmv", "order_count", "order_user_count", "etl_time")
-        )
-
-        # 无数据时也要产出当天行（以 0 填充），方便 BI 看板连续展示
-        if result.count() == 0:
-            result = spark.createDataFrame(
-                [(dt, 0.0, 0, 0)],
-                schema="dt string, gmv double, order_count long, order_user_count long",
-            ).withColumn("etl_time", F.current_timestamp())
-
-        output_path = str(ADS_DIR / "ads_gmv_daily")
-        result.write.mode("overwrite").partitionBy("dt").parquet(output_path)
-
-        return result
-    finally:
-        if close_spark:
-            spark.stop()
+build_gmv_daily = build
+build_ads_gmv_daily = build

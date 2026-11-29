@@ -1,109 +1,92 @@
-"""DWS 用户日度汇总 —— 每天每个有下单行为的用户一条记录。
+"""DWS user daily - one row per user_id + dt per day.
 
-事实粒度：user_id + dt
-订单金额、支付金额、退款金额均为可加事实（在各自事实表粒度上求和）。
+Granularity: user_id + dt.
 """
 from __future__ import annotations
 
-from pyspark.sql import DataFrame, SparkSession
-from pyspark.sql import functions as F
+from datetime import datetime
 
-from config import DWD_DIR, DWS_DIR, get_spark_session
+import pandas as pd
+import numpy as np
+
+from config import DWD_DIR, DWS_DIR
 
 
-def build_user_daily(dt: str, spark: SparkSession | None = None) -> DataFrame:
-    """构建用户日度指标。
+def build(dt: str | None = None) -> pd.DataFrame:
+    """Build DWS user daily aggregates."""
+    if dt is None:
+        dt = datetime.now().strftime("%Y-%m-%d")
 
-    从 dwd_order_detail（有效订单）、dwd_payment（成功支付）、
-    dwd_refund（已完成退款）三张事实表聚合。
+    order_df = _read_partition(DWD_DIR / "dwd_order_detail", dt)
+    pay_df = _read_partition(DWD_DIR / "dwd_payment", dt)
+    refund_df = _read_partition(DWD_DIR / "dwd_refund", dt)
 
-    Args:
-        dt: 分区日期，格式 "yyyy-MM-dd"。
-        spark: 可选的已有 SparkSession；若未传入则自动创建并在方法结束后关闭。
+    if order_df.empty:
+        logger.warning("[dws_user_daily] no order data for dt=%s", dt)
+        return pd.DataFrame()
 
-    Returns:
-        DataFrame，列：dt, user_id, order_count, order_amount,
-        payment_count, payment_amount, refund_count, refund_amount,
-        first_order_time, last_order_time, etl_time。
-    """
-    close_spark = spark is None
-    if spark is None:
-        spark = get_spark_session()
+    # user orders (exclude cancelled)
+    valid_orders = order_df[order_df["order_status"] != "cancelled"]
+    user_order = valid_orders.groupby("user_id", as_index=False).agg(
+        order_count=("order_id", "nunique"),
+        order_amount=("item_amount", "sum"),
+        first_order_time=("order_time", "min"),
+        last_order_time=("order_time", "max"),
+    )
 
+    # user payments (success only)
+    user_pay = pd.DataFrame(columns=["user_id", "payment_count", "payment_amount"])
+    if not pay_df.empty:
+        success_pay = pay_df[pay_df["payment_status"] == "success"]
+        user_pay = success_pay.groupby("user_id", as_index=False).agg(
+            payment_count=("payment_id", "nunique"),
+            payment_amount=("payment_amount", "sum"),
+        )
+
+    # user refunds (completed only)
+    user_refund = pd.DataFrame(columns=["user_id", "refund_count", "refund_amount"])
+    if not refund_df.empty:
+        completed_refund = refund_df[refund_df["refund_status"] == "completed"]
+        user_refund = completed_refund.groupby("user_id", as_index=False).agg(
+            refund_count=("refund_id", "nunique"),
+            refund_amount=("refund_amount", "sum"),
+        )
+
+    # Merge all
+    result = user_order.merge(user_pay, on="user_id", how="left")
+    result = result.merge(user_refund, on="user_id", how="left")
+    result = result.fillna(0)
+
+    # Only users with orders
+    result = result[result["order_count"] > 0]
+
+    result["dt"] = dt
+    result["etl_time"] = pd.Timestamp.now()
+
+    result = result[["dt", "user_id", "order_count", "order_amount",
+                     "payment_count", "payment_amount",
+                     "refund_count", "refund_amount",
+                     "first_order_time", "last_order_time", "etl_time"]]
+
+    out = DWS_DIR / "dws_user_daily"
+    out.mkdir(parents=True, exist_ok=True)
+    result.to_parquet(out, partition_cols=["dt"], engine="pyarrow", compression="snappy")
+    return result
+
+
+def _read_partition(path, dt):
+    """Read a single dt partition from a parquet directory."""
+    import pyarrow.parquet as pq
+    if not list(path.glob("*.parquet")) and not list(path.glob("dt=*")):
+        return pd.DataFrame()
     try:
-        order_df = spark.read.parquet(str(DWD_DIR / "dwd_order_detail")).filter(F.col("dt") == dt)
-        pay_df   = spark.read.parquet(str(DWD_DIR / "dwd_payment")).filter(F.col("dt") == dt)
-        refund_df = spark.read.parquet(str(DWD_DIR / "dwd_refund")).filter(F.col("dt") == dt)
+        return pd.read_parquet(path, filters=[("dt", "==", dt)])
+    except Exception:
+        return pd.DataFrame()
 
-        # 用户订单 —— 排除已取消订单
-        user_order = (
-            order_df
-            .filter(F.col("order_status") != "cancelled")
-            .groupBy("user_id")
-            .agg(
-                F.countDistinct("order_id").alias("order_count"),
-                F.sum("item_amount").alias("order_amount"),
-                F.min("order_time").alias("first_order_time"),
-                F.max("order_time").alias("last_order_time"),
-            )
-        )
 
-        # 用户支付 —— 仅成功支付
-        user_pay = (
-            pay_df
-            .filter(F.col("payment_status") == "success")
-            .groupBy("user_id")
-            .agg(
-                F.countDistinct("payment_id").alias("payment_count"),
-                F.sum("payment_amount").alias("payment_amount"),
-            )
-        )
+import logging
+logger = logging.getLogger(__name__)
 
-        # 用户退款 —— 仅已完成退款
-        user_refund = (
-            refund_df
-            .filter(F.col("refund_status") == "completed")
-            .groupBy("user_id")
-            .agg(
-                F.countDistinct("refund_id").alias("refund_count"),
-                F.sum("refund_amount").alias("refund_amount"),
-            )
-        )
-
-        # 全外连接：允许仅有退款而无支付、仅有订单而无支付等边界情况
-        result = (
-            user_order
-            .join(user_pay, "user_id", "full_outer")
-            .join(user_refund, "user_id", "full_outer")
-            .fillna(
-                0,
-                ["order_count", "order_amount", "payment_count",
-                 "payment_amount", "refund_count", "refund_amount"],
-            )
-            .filter(F.col("user_id").isNotNull())
-        )
-
-        # 当日零订单的用户不产出记录（日度汇总，非快照）
-        result = result.filter(F.col("order_count") > 0)
-
-        result = (
-            result
-            .withColumn("dt", F.lit(dt))
-            .withColumn("etl_time", F.current_timestamp())
-            .select(
-                "dt", "user_id",
-                "order_count", "order_amount",
-                "payment_count", "payment_amount",
-                "refund_count", "refund_amount",
-                "first_order_time", "last_order_time",
-                "etl_time",
-            )
-        )
-
-        output_path = str(DWS_DIR / "dws_user_daily")
-        result.write.mode("overwrite").partitionBy("dt").parquet(output_path)
-
-        return result
-    finally:
-        if close_spark:
-            spark.stop()
+build_user_daily = build
+build_dws_user_daily = build

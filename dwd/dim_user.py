@@ -1,259 +1,150 @@
-"""User dimension — SCD Type 2 with eff_start_date / eff_end_date / is_current.
+"""User dimension - SCD Type 2 on user_level, default_region_id, default_address, status.
 
 Business key: user_id.
-Tracked attributes: user_level, region_id, address, status.
-
-Edge cases handled:
-  - Same user appears multiple times in a batch: dedup, keep latest.
-  - Null business key: logged and skipped.
-  - Late-arriving changes: processed based on change detection.
-  - Same-day multiple changes: only one row kept per day per user.
+Tracked attributes: user_level, default_region_id, default_address, status.
 """
 from __future__ import annotations
 
 import logging
 from datetime import date, datetime
 
-from pyspark.sql import DataFrame, SparkSession, Row
-from pyspark.sql import functions as F
-from pyspark.sql import Window
-from pyspark.sql.types import (
-    StructType, StructField, IntegerType, StringType, DateType,
-    BooleanType, TimestampType, LongType,
-)
+import pandas as pd
+import numpy as np
 
-from config import DWD_DIR, ODS_DIR
+from config import DATA_DIR, DWD_DIR
 
 logger = logging.getLogger(__name__)
 
 _END_OF_TIME = "9999-12-31"
-
-DIM_USER_SCHEMA = StructType([
-    StructField("user_key", LongType(), False),
-    StructField("user_id", IntegerType(), False),
-    StructField("user_name", StringType(), True),
-    StructField("user_level", StringType(), True),
-    StructField("region_id", IntegerType(), True),
-    StructField("address", StringType(), True),
-    StructField("status", StringType(), True),
-    StructField("register_date", DateType(), True),
-    StructField("eff_start_date", DateType(), False),
-    StructField("eff_end_date", DateType(), False),
-    StructField("is_current", BooleanType(), False),
-    StructField("etl_time", TimestampType(), False),
-])
+_TRACKED_COLS = ["user_level", "default_region_id", "default_address", "status"]
 
 
-def _generate_user_key(spark: SparkSession, existing_max: int = 0) -> int:
-    """Return a simple auto-increment counter for surrogate keys."""
-    _generate_user_key._counter = getattr(_generate_user_key, "_counter", existing_max)
-    _generate_user_key._counter += 1
-    return _generate_user_key._counter
+def _safe_eq(a, b) -> bool:
+    """Compare two values, treating NaN == NaN as equal."""
+    if pd.isna(a) and pd.isna(b):
+        return True
+    return a == b
 
 
-def _read_existing(spark: SparkSession) -> DataFrame | None:
+def _read_existing(path) -> pd.DataFrame | None:
     """Read existing dim_user from DWD_DIR, or return None."""
-    path = DWD_DIR / "dim_user"
-    if not (path / "_SUCCESS").exists() and not list(path.glob("*.parquet")):
-        return None
-    try:
-        return spark.read.parquet(str(path))
-    except Exception:
-        return None
+    f = path / "data.parquet"
+    if f.exists():
+        return pd.read_parquet(f)
+    return None
 
 
-def _extract_incoming(spark: SparkSession) -> DataFrame:
-    """Extract distinct latest user records from ODS.
-
-    Priority: ods_user if available; otherwise extract from ods_order.
-    """
-    user_path = ODS_DIR / "ods_user"
-    order_path = ODS_DIR / "ods_order"
-
-    if user_path.exists() and list(user_path.glob("*.parquet")):
-        df = spark.read.parquet(str(user_path))
-    elif order_path.exists() and list(order_path.glob("*.parquet")):
-        logger.info("[dim_user] reading users from ods_order")
-        odf = spark.read.parquet(str(order_path))
-        df = odf.select(
-            F.col("user_id"),
-            F.col("region_id"),
-        ).withColumn("user_name", F.lit(None).cast("string"))
-        df = df.withColumn("user_level", F.lit(None).cast("string"))
-        df = df.withColumn("address", F.lit(None).cast("string"))
-        df = df.withColumn("status", F.lit("active"))
-        df = df.withColumn("register_date", F.current_date())
-    else:
-        raise FileNotFoundError("No ods_user or ods_order data found.")
-
-    # dedup: keep latest per user_id
-    win = Window.partitionBy("user_id").orderBy(F.col("ingest_time").desc_nulls_last())
-    latest = (
-        df
-        .withColumn("_rn", F.row_number().over(win))
-        .filter(F.col("_rn") == 1)
-        .drop("_rn")
-    )
-
-    # filter null user_id
-    null_count = latest.filter(F.col("user_id").isNull()).count()
+def _read_source() -> pd.DataFrame:
+    """Read source user data from DATA_DIR."""
+    src = DATA_DIR / "dim_user.parquet"
+    if not src.exists():
+        raise FileNotFoundError(f"Source user data not found: {src}")
+    raw = pd.read_parquet(src)
+    count_before = len(raw)
+    raw = raw.dropna(subset=["user_id"])
+    null_count = count_before - len(raw)
     if null_count > 0:
-        logger.warning("[dim_user] %d rows with null user_id — excluded", null_count)
-        latest = latest.filter(F.col("user_id").isNotNull())
-
-    return latest
+        logger.warning("[dim_user] %d rows with null user_id excluded", null_count)
+    return raw
 
 
-def build(spark: SparkSession) -> DataFrame:
+def build() -> pd.DataFrame:
     """Run SCD Type 2 merge for dim_user."""
     today = date.today()
-    yesterday = today.replace(day=today.day - 1) if today.day > 1 else today
+    yesterday = today if today.day == 1 else today.replace(day=today.day - 1)
     etl_now = datetime.now()
 
-    incoming = _extract_incoming(spark)
-    existing = _read_existing(spark)
+    incoming = _read_source()
+    out_dir = DWD_DIR / "dim_user"
+    existing = _read_existing(out_dir)
 
-    # --- no existing dim: first load, insert all ---------------------------------
+    # --- first load: insert all as current ---
     if existing is None:
-        logger.info("[dim_user] first load — inserting all as current")
-        # assign surrogate keys
-        incoming_pd = incoming.toPandas()
+        logger.info("[dim_user] first load - inserting all")
         rows: list[dict] = []
-        for idx, (_, row) in enumerate(incoming_pd.iterrows(), start=1):
+        for idx, (_, row) in enumerate(incoming.iterrows(), start=1):
             rows.append({
-                "user_key": idx,
-                "user_id": int(row["user_id"]),
+                "user_sk": idx,
+                "user_id": str(row["user_id"]),
                 "user_name": row.get("user_name"),
                 "user_level": row.get("user_level"),
-                "region_id": int(row["region_id"]) if row.get("region_id") is not None else None,
-                "address": row.get("address"),
-                "status": row.get("status", "active"),
-                "register_date": row.get("register_date", today),
+                "phone": row.get("phone"),
+                "email": row.get("email"),
+                "default_region_id": row.get("default_region_id"),
+                "default_address": row.get("default_address"),
+                "status": row.get("status"),
+                "created_time": row.get("created_time"),
                 "eff_start_date": today,
                 "eff_end_date": date.fromisoformat(_END_OF_TIME),
                 "is_current": True,
                 "etl_time": etl_now,
             })
-        result = spark.createDataFrame(rows, DIM_USER_SCHEMA)
-        out = DWD_DIR / "dim_user"
-        result.write.mode("overwrite").parquet(str(out))
-        logger.info("[dim_user] %d rows (first load) -> %s", len(rows), out)
+        result = pd.DataFrame(rows)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        result.to_parquet(out_dir / "data.parquet", index=False, engine="pyarrow", compression="snappy")
+        logger.info("[dim_user] first load: %d rows -> %s", len(rows), out_dir)
         return result
 
-    # --- SCD2 merge ---------------------------------------------------------------
-    # We use a DataFrame approach: join existing current rows with incoming,
-    # detect changes, then union results.
+    # --- SCD2 merge ---
+    existing_current = existing[existing["is_current"] == True].copy()
 
-    existing_current = existing.filter(F.col("is_current") == True)
-
-    joined = (
-        existing_current.alias("old")
-        .join(
-            incoming.alias("new"),
-            F.col("old.user_id") == F.col("new.user_id"),
-            "full_outer",
-        )
-        .select(
-            F.coalesce(F.col("old.user_id"), F.col("new.user_id")).alias("user_id"),
-            F.col("old.user_key"),
-            F.col("old.user_name").alias("old_user_name"),
-            F.col("new.user_name").alias("new_user_name"),
-            F.col("old.user_level").alias("old_user_level"),
-            F.col("new.user_level").alias("new_user_level"),
-            F.col("old.region_id").alias("old_region_id"),
-            F.col("new.region_id").alias("new_region_id"),
-            F.col("old.address").alias("old_address"),
-            F.col("new.address").alias("new_address"),
-            F.col("old.status").alias("old_status"),
-            F.col("new.status").alias("new_status"),
-            F.col("new.register_date"),
-            F.col("old.eff_start_date"),
-        )
+    joined = existing_current.merge(
+        incoming, on="user_id", how="outer", suffixes=("_old", "_new"), indicator=True,
     )
 
-    # classify rows
-    classified = joined.withColumn(
-        "row_type",
-        F.when(F.col("user_key").isNull(), F.lit("new_insert"))
-         .when(
-             (F.col("new_user_level").eqNullSafe(F.col("old_user_level")))
-             & (F.col("new_region_id").eqNullSafe(F.col("old_region_id")))
-             & (F.col("new_address").eqNullSafe(F.col("old_address")))
-             & (F.col("new_status").eqNullSafe(F.col("old_status"))),
-             F.lit("unchanged"),
-         )
-         .otherwise(F.lit("changed")),
-    )
+    def _classify(row):
+        if row["_merge"] == "right_only":
+            return "new_insert"
+        for col in _TRACKED_COLS:
+            old_val = row.get(f"{col}_old")
+            new_val = row.get(f"{col}_new")
+            if not _safe_eq(old_val, new_val):
+                return "changed"
+        return "unchanged"
 
-    # --- build result DataFrames ------------------------------------------------
+    joined["row_type"] = joined.apply(_classify, axis=1)
 
-    # (a) unchanged rows — keep as-is
-    unchanged = existing.join(
-        classified.filter(F.col("row_type") == "unchanged").select("user_id"),
-        on="user_id",
-        how="inner",
-    ).select(
-        "user_key", "user_id", "user_name", "user_level", "region_id",
-        "address", "status", "register_date",
-        "eff_start_date", "eff_end_date", "is_current", "etl_time",
-    )
+    unchanged_ids = set(joined.loc[joined["row_type"] == "unchanged", "user_id"])
+    unchanged = existing[existing["user_id"].isin(unchanged_ids)].copy()
 
-    # (b) closed old versions for changed rows
-    closed_old = (
-        existing.join(
-            classified.filter(F.col("row_type") == "changed").select("user_id"),
-            on="user_id",
-            how="inner",
-        )
-        .filter(F.col("is_current") == True)
-        .select(
-            "user_key", "user_id", "user_name", "user_level", "region_id",
-            "address", "status", "register_date",
-            "eff_start_date",
-            F.lit(yesterday).cast(DateType()).alias("eff_end_date"),
-            F.lit(False).alias("is_current"),
-            F.current_timestamp().alias("etl_time"),
-        )
-    )
+    changed_ids = set(joined.loc[joined["row_type"] == "changed", "user_id"])
+    closed_old_mask = (existing["user_id"].isin(changed_ids)) & (existing["is_current"] == True)
+    closed_old = existing.loc[closed_old_mask].copy()
+    closed_old["eff_end_date"] = yesterday
+    closed_old["is_current"] = False
+    closed_old["etl_time"] = etl_now
 
-    # (c) new inserts for changed and new_insert rows
-    max_existing_key = existing.agg(F.max("user_key")).collect()[0][0] or 0
-    new_rows = classified.filter(
-        F.col("row_type").isin("changed", "new_insert")
-    )
-
-    # assign new surrogate keys sequentially
-    new_rows_pd = new_rows.toPandas()
     insert_rows: list[dict] = []
-    next_key = int(max_existing_key) + 1
-    for _, row in new_rows_pd.iterrows():
+    max_sk = int(existing["user_sk"].max()) if not existing.empty else 0
+    next_sk = max_sk + 1
+
+    for _, row in joined[joined["row_type"].isin(["changed", "new_insert"])].iterrows():
         insert_rows.append({
-            "user_key": next_key,
-            "user_id": int(row["user_id"]),
-            "user_name": row.get("new_user_name") or row.get("old_user_name"),
-            "user_level": row.get("new_user_level") or row.get("old_user_level"),
-            "region_id": int(row["new_region_id"]) if row.get("new_region_id") is not None
-                         else (int(row["old_region_id"]) if row.get("old_region_id") is not None else None),
-            "address": row.get("new_address") or row.get("old_address"),
-            "status": row.get("new_status") or row.get("old_status"),
-            "register_date": row.get("register_date", today),
+            "user_sk": next_sk,
+            "user_id": str(row["user_id"]),
+            "user_name": row.get("user_name_new", row.get("user_name")),
+            "user_level": row.get("user_level_new", row.get("user_level")),
+            "phone": row.get("phone_new", row.get("phone")),
+            "email": row.get("email_new", row.get("email")),
+            "default_region_id": row.get("default_region_id_new", row.get("default_region_id")),
+            "default_address": row.get("default_address_new", row.get("default_address")),
+            "status": row.get("status_new", row.get("status")),
+            "created_time": row.get("created_time_new", row.get("created_time")),
             "eff_start_date": today,
             "eff_end_date": date.fromisoformat(_END_OF_TIME),
             "is_current": True,
             "etl_time": etl_now,
         })
-        next_key += 1
+        next_sk += 1
 
-    new_inserts = spark.createDataFrame(insert_rows, DIM_USER_SCHEMA)
+    new_inserts = pd.DataFrame(insert_rows)
+    result = pd.concat([unchanged, closed_old, new_inserts], ignore_index=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    result.to_parquet(out_dir / "data.parquet", index=False, engine="pyarrow", compression="snappy")
 
-    # --- union and write --------------------------------------------------------
-    result = unchanged.unionByName(closed_old).unionByName(new_inserts)
-    out = DWD_DIR / "dim_user"
-    result.write.mode("overwrite").parquet(str(out))
-
-    counts = result.groupBy("is_current").count().collect()
-    logger.info(
-        "[dim_user] SCD2 merge: %s -> %s",
-        {r["is_current"]: r["count"] for r in counts}, out,
-    )
+    counts = result["is_current"].value_counts().to_dict()
+    logger.info("[dim_user] SCD2 merge: %s -> %s", counts, out_dir)
     return result
+
+
+build_dim_user = build

@@ -1,62 +1,58 @@
-"""DWS 店铺日度汇总 —— 每天每个有订单的店铺一条记录。
+"""DWS store daily - one row per store_id + dt.
 
-事实粒度：store_id + dt
+Granularity: store_id + dt.
 """
 from __future__ import annotations
 
-from pyspark.sql import DataFrame, SparkSession
-from pyspark.sql import functions as F
+from datetime import datetime
 
-from config import DWD_DIR, DWS_DIR, get_spark_session
+import pandas as pd
+import numpy as np
+
+from config import DWD_DIR, DWS_DIR
+
+import logging
+logger = logging.getLogger(__name__)
 
 
-def build_store_daily(dt: str, spark: SparkSession | None = None) -> DataFrame:
-    """构建店铺日度指标。
+def build(dt: str | None = None) -> pd.DataFrame:
+    """Build DWS store daily aggregates."""
+    if dt is None:
+        dt = datetime.now().strftime("%Y-%m-%d")
 
-    仅从 dwd_order_detail 聚合。
+    order_df = _read_partition(DWD_DIR / "dwd_order_detail", dt)
 
-    Args:
-        dt: 分区日期，格式 "yyyy-MM-dd"。
-        spark: 可选的已有 SparkSession。
+    if order_df.empty:
+        return pd.DataFrame()
 
-    Returns:
-        DataFrame，列：dt, store_id, order_count, order_amount,
-        user_count, etl_time。
-    """
-    close_spark = spark is None
-    if spark is None:
-        spark = get_spark_session()
+    valid_orders = order_df[order_df["order_status"] != "cancelled"]
+    store_agg = valid_orders.groupby("store_id", as_index=False).agg(
+        order_count=("order_id", "nunique"),
+        order_amount=("item_amount", "sum"),
+        user_count=("user_id", "nunique"),
+    )
+    store_agg = store_agg[store_agg["store_id"].notna()]
 
+    result = store_agg.copy()
+    result["dt"] = dt
+    result["etl_time"] = pd.Timestamp.now()
+
+    result = result[["dt", "store_id", "order_count", "order_amount", "user_count", "etl_time"]]
+
+    out = DWS_DIR / "dws_store_daily"
+    out.mkdir(parents=True, exist_ok=True)
+    result.to_parquet(out, partition_cols=["dt"], engine="pyarrow", compression="snappy")
+    return result
+
+
+def _read_partition(path, dt):
+    if not list(path.glob("*.parquet")) and not list(path.glob("dt=*")):
+        return pd.DataFrame()
     try:
-        order_df = spark.read.parquet(str(DWD_DIR / "dwd_order_detail")).filter(F.col("dt") == dt)
+        return pd.read_parquet(path, filters=[("dt", "==", dt)])
+    except Exception:
+        return pd.DataFrame()
 
-        store_agg = (
-            order_df
-            .filter(F.col("order_status") != "cancelled")
-            .groupBy("store_id")
-            .agg(
-                F.countDistinct("order_id").alias("order_count"),
-                F.sum("item_amount").alias("order_amount"),
-                F.countDistinct("user_id").alias("user_count"),
-            )
-            .filter(F.col("store_id").isNotNull())
-        )
 
-        result = (
-            store_agg
-            .withColumn("dt", F.lit(dt))
-            .withColumn("etl_time", F.current_timestamp())
-            .select(
-                "dt", "store_id",
-                "order_count", "order_amount", "user_count",
-                "etl_time",
-            )
-        )
-
-        output_path = str(DWS_DIR / "dws_store_daily")
-        result.write.mode("overwrite").partitionBy("dt").parquet(output_path)
-
-        return result
-    finally:
-        if close_spark:
-            spark.stop()
+build_store_daily = build
+build_dws_store_daily = build
